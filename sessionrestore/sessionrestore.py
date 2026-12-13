@@ -15,6 +15,7 @@ LOG = logging.getLogger('rhythmbox-session-restore')
 STATE_DIR = Path(os.environ.get('XDG_STATE_HOME', os.path.expanduser('~/.local/state'))) / 'rhythmbox-session-restore'
 STATE_FILE = STATE_DIR / 'session.json'
 PENDING_FILE = STATE_DIR / 'pending-resume.json'
+QUEUE_SOURCES = {'Album Shuffle Queue': 'album', 'Folder Shuffle Queue': 'folder'}
 CHECKPOINT_SECONDS = 10
 MAX_RESTORE_SECONDS = 600  # Large/slow network libraries may need time to load.
 
@@ -202,6 +203,9 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             return {'kind': 'other', 'name': ''}
         try:
             name = source.props.name
+            if name in QUEUE_SOURCES and isinstance(source, RB.Source):
+                if source.get_property('play-order') is not None:
+                    return {'kind': 'shuffle-queue', 'name': name}
             # Compare source names as GI may return different Python wrappers
             # for the same underlying GObject. Never silently call a playlist Music.
             for playlist in self.shell.props.playlist_manager.get_playlists():
@@ -338,6 +342,10 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                 LOG.warning('Session Restore: saved song left playlist; cancelling stale correction')
                 self._abandon_pending_for_external_playback()
                 return GLib.SOURCE_REMOVE
+            if not self._queue_bookmark_matches(self.saved):
+                LOG.warning('Session Restore: queue bookmark changed; cancelling stale correction')
+                self._abandon_pending_for_external_playback()
+                return GLib.SOURCE_REMOVE
             self.correcting_first_play = True
             # We are responding to the user's actual Play action, not starting
             # audio on startup. The mute is held until our seek is complete.
@@ -414,6 +422,18 @@ class SessionRestore(GObject.Object, Peas.Activatable):
     def _source_for_saved(self, state):
         source_info = state.get('source') or {}
         name = source_info.get('name')
+        if name in QUEUE_SOURCES and source_info.get('kind') in ('other', 'shuffle-queue'):
+            # A native queue is a real RB.Source but not in playlist_manager.
+            # Never silently fall back to Music for a known saved queue.
+            found = []
+            def visit(model, _path, it, _data):
+                page = model.get_value(it, 1)  # RB_DISPLAY_PAGE_MODEL_COLUMN_PAGE
+                if isinstance(page, RB.Source) and page.props.name == name and page.get_property('play-order') is not None:
+                    found.append(page)
+                    return True
+                return False
+            self.shell.props.display_page_model.foreach(visit, None)
+            return found[0] if found else None
         if source_info.get('kind') == 'playlist':
             for playlist in self.shell.props.playlist_manager.get_playlists():
                 if playlist.props.name == name:
@@ -461,6 +481,20 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             LOG.exception('Session Restore: shuffle readiness check failed, continuing independently')
             return False
 
+    def _queue_bookmark_matches(self, state):
+        info = state.get('source') or {}
+        name = info.get('name')
+        if name not in QUEUE_SOURCES or info.get('kind') not in ('other', 'shuffle-queue'):
+            return True
+        root = STATE_DIR.parent / 'rhythmbox-shuffle-state'
+        value = read_json(root / (QUEUE_SOURCES[name] + '-queue-v2.json'))
+        try:
+            deck = value['deck']
+            cursor = deck['cursor']
+            return isinstance(cursor, int) and 0 <= cursor < len(deck['history']) and deck['history'][cursor] == state['uri']
+        except (KeyError, TypeError, IndexError):
+            return False
+
     def _playlist_contains(self, playlist, uri):
         model = playlist.get_query_model()
         if model is None:
@@ -497,6 +531,8 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                                      ((state.get('source') or {}).get('name') or '(unnamed)'))
             if (state.get('source') or {}).get('kind') == 'playlist' and not self._playlist_contains(source, state['uri']):
                 return self._waiting('saved song not present in playlist yet: %s' % source.props.name)
+            if not self._queue_bookmark_matches(state):
+                return self._waiting('saved queue bookmark differs or is not ready; explicit Resume remains available')
             if self._wait_for_shuffle_readiness(state):
                 return self._waiting('shuffle plugin has not finished recovering its sequence')
             self.last_wait_reason = None
