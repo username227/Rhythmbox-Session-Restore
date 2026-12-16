@@ -17,6 +17,11 @@ STATE_FILE = STATE_DIR / 'session.json'
 PENDING_FILE = STATE_DIR / 'pending-resume.json'
 CHECKPOINT_SECONDS = 10
 MAX_RESTORE_SECONDS = 600  # Large/slow network libraries may need time to load.
+# Native RB.Source pages introduced by the rewritten group shuffle plugins.
+NATIVE_SHUFFLE_TYPES = {
+    'Album Shuffle Queue': 'RbAlbumQueueSourceV2',
+    'Folder Shuffle Queue': 'RbFolderQueueSourceV2',
+}
 
 
 def atomic_json(path, payload):
@@ -202,6 +207,8 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             return {'kind': 'other', 'name': ''}
         try:
             name = source.props.name
+            if self._is_native_shuffle_source(source, name):
+                return {'kind': 'shuffle', 'name': name}
             # Compare source names as GI may return different Python wrappers
             # for the same underlying GObject. Never silently call a playlist Music.
             for playlist in self.shell.props.playlist_manager.get_playlists():
@@ -304,7 +311,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                 return
         if self.awaiting_play and entry is not None:
             uri = entry.get_string(RB.RhythmDBPropType.LOCATION)
-            if uri == self.pending_seek_uri:
+            if uri == self.pending_seek_uri and self._native_shuffle_playing_source_matches():
                 if self.seek_timer_id is None:
                     self.seek_attempts = 0
                     self.seek_timer_id = GLib.timeout_add(200, self._finish_deferred_seek)
@@ -338,6 +345,12 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                 LOG.warning('Session Restore: saved song left playlist; cancelling stale correction')
                 self._abandon_pending_for_external_playback()
                 return GLib.SOURCE_REMOVE
+            if self._native_shuffle_name(self.saved or {}) is not None:
+                bookmark = self._native_shuffle_bookmark(source, self.saved)
+                if bookmark is None or bookmark['uri'] != self.pending_seek_uri:
+                    LOG.warning('Session Restore: shuffle queue changed; cancelling stale correction')
+                    self._abandon_pending_for_external_playback()
+                    return GLib.SOURCE_REMOVE
             self.correcting_first_play = True
             # We are responding to the user's actual Play action, not starting
             # audio on startup. The mute is held until our seek is complete.
@@ -411,9 +424,79 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             GLib.source_remove(self.restore_timer_id)
             self.restore_timer_id = None
 
+    @staticmethod
+    def _native_shuffle_name(state):
+        source_info = state.get('source') or {}
+        name = source_info.get('name')
+        # Earlier Session Restore versions recorded these sources as "other".
+        # Do not reinterpret a normal playlist with the same user-visible name.
+        if source_info.get('kind') in ('shuffle', 'other') and name in NATIVE_SHUFFLE_TYPES:
+            return name
+        return None
+
+    @staticmethod
+    def _is_native_shuffle_source(source, name):
+        if source is None or name not in NATIVE_SHUFFLE_TYPES:
+            return False
+        try:
+            return (isinstance(source, RB.Source) and
+                    source.props.name == name and
+                    GObject.type_name(source.__gtype__) == NATIVE_SHUFFLE_TYPES[name])
+        except (AttributeError, TypeError, RuntimeError):
+            return False
+
+    def _find_native_shuffle_source(self, name):
+        # RBShell exposes RBDisplayPageModel. Column 1 contains the actual
+        # RBDisplayPage object. Traverse synchronously: do not retain a GTK
+        # iterator across main-loop turns or confuse the queue with Music.
+        model = self.shell.props.display_page_model
+        found = []
+        def visit(tree_model, _path, iterator, _data):
+            page = tree_model.get_value(iterator, 1)
+            if self._is_native_shuffle_source(page, name):
+                found.append(page)
+                return True
+            return False
+        if model is not None:
+            model.foreach(visit, None)
+        return found[0] if found else None
+
+    def _native_shuffle_bookmark(self, source, state):
+        # Query the existing queue's live source-specific order. Its controller
+        # owns the deck; Session Restore reads the bookmark but never modifies it.
+        order = source.get_property('play-order')
+        controller = getattr(order, 'controller', None)
+        if (controller is None or not getattr(controller, 'active', False) or
+                getattr(controller, 'page', None) != source or
+                getattr(controller, 'pending', None) is not None):
+            return None
+        deck = getattr(controller, 'deck', None)
+        current = getattr(deck, 'current', None)
+        if not current:
+            return None
+        effective = dict(state)
+        effective['source'] = {'kind': 'shuffle', 'name': source.props.name}
+        if current != state.get('uri'):
+            # A newer queue bookmark takes precedence over a stale song
+            # snapshot; never play an unrelated entry through the queue.
+            effective['uri'] = current
+            effective['position'] = max(0, int(controller.position))
+        return effective
+
+    def _native_shuffle_playing_source_matches(self):
+        name = self._native_shuffle_name(self.saved or {})
+        if name is None:
+            return True
+        return self._is_native_shuffle_source(self.player.get_playing_source(), name)
+
     def _source_for_saved(self, state):
         source_info = state.get('source') or {}
         name = source_info.get('name')
+        queue_name = self._native_shuffle_name(state)
+        if queue_name is not None:
+            # Missing or not-yet-created queue: wait, never silently restore
+            # through Music and lose the shuffled playback order.
+            return self._find_native_shuffle_source(queue_name)
         if source_info.get('kind') == 'playlist':
             for playlist in self.shell.props.playlist_manager.get_playlists():
                 if playlist.props.name == name:
@@ -488,13 +571,18 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             return GLib.SOURCE_REMOVE
         try:
             state = self.saved
+            queue_name = self._native_shuffle_name(state)
+            source = self._source_for_saved(state)
+            if source is None:
+                return self._waiting('saved playback source not loaded yet: %s' %
+                                     ((state.get('source') or {}).get('name') or '(unnamed)'))
+            if queue_name is not None:
+                state = self._native_shuffle_bookmark(source, state)
+                if state is None:
+                    return self._waiting('native shuffle queue has not finished loading its saved deck')
             entry = self.db.entry_lookup_by_location(state['uri'])
             if entry is None:
                 return self._waiting('song not in Rhythmbox database yet')
-            source = self._source_for_saved(state)
-            if source is None:
-                return self._waiting('saved playlist not loaded yet: %s' %
-                                     ((state.get('source') or {}).get('name') or '(unnamed)'))
             if (state.get('source') or {}).get('kind') == 'playlist' and not self._playlist_contains(source, state['uri']):
                 return self._waiting('saved song not present in playlist yet: %s' % source.props.name)
             if self._wait_for_shuffle_readiness(state):
@@ -509,6 +597,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             # uses the selected row when there is no playing entry. Never call
             # play_entry() at startup: doing so starts a real audio stream.
             self._select_and_highlight(source, state['uri'])
+            self.saved = state
             self.pending_seek_uri = state['uri']
             self.pending_seek_position = max(0, int(state.get('position', 0)))
             # No stream is opened here. Hold audio muted before the eventual
@@ -540,6 +629,14 @@ class SessionRestore(GObject.Object, Peas.Activatable):
         Do not mutate the play order or play_entry() at startup: the latter
         opens audio, and the former risks changing shuffle continuation.
         """
+        if self._is_native_shuffle_source(source, source.props.name):
+            # These custom RB.Source pages have no native RBEntryView; their
+            # own play order returns the bookmarked song when native Play
+            # is pressed with no active stream. Selecting the source itself
+            # is sufficient. Do not fabricate a playlist or start playback.
+            self.shell.props.display_page_tree.select(source)
+            self.player.set_selected_source(source)
+            return
         try:
             self.shell.props.display_page_tree.select(source)
             # Explicitly synchronize the player as the original Rhythmbox
@@ -596,7 +693,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             if entry is None:
                 raise RuntimeError('player entry is not established yet')
             uri = entry.get_string(RB.RhythmDBPropType.LOCATION)
-            if uri != self.pending_seek_uri:
+            if uri != self.pending_seek_uri or not self._native_shuffle_playing_source_matches():
                 if not self.correcting_first_play and self.first_play_correction_id is None:
                     self.first_play_correction_id = GLib.idle_add(self._correct_first_play)
                 raise RuntimeError('wrong entry selected by player; correction pending')
