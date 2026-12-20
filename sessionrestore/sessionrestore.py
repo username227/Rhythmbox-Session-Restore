@@ -88,6 +88,8 @@ class SessionRestore(GObject.Object, Peas.Activatable):
         self.first_play_correction_id = None
         self._interop_app = None
         self._interop_action = None
+        self.activation_view = None
+        self.activation_handler = None
 
     def do_activate(self):
         self.shell = self.object
@@ -117,6 +119,8 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                 ('playing-changed', self.on_play_changed),
                 ('playing-source-changed', self.on_source_changed)):
             self.handlers.append((self.player, self.player.connect(signal, callback)))
+        self.handlers.append((self.shell, self.shell.connect('notify::selected-page', self._watch_activation_view)))
+        self._watch_activation_view()
         self.handlers.append((self.db, self.db.connect('load-complete', self.on_load_complete)))
         # Rhythmbox's rb_shell_quit() hides the window BEFORE stopping the
         # playback backend. Capture the precise position at that boundary;
@@ -140,6 +144,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                     'recovering saved session' if self.restoring else 'monitoring playback')
 
     def do_deactivate(self):
+        self._disconnect_activation_view()
         if self._interop_app is not None and self._interop_action is not None:
             self._interop_app.remove_action('session-restore-abandon-pending')
             self._interop_action = None
@@ -301,7 +306,51 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             except (RuntimeError, AttributeError):
                 pass
             self.native_header_label = None
-        LOG.warning('Session Restore: abandoned pending restore for explicit shuffle action')
+        LOG.warning('Session Restore: abandoned pending restore for new playback')
+
+    def _resume_source_matches(self):
+        return self._native_shuffle_playing_source_matches()
+
+    def _disconnect_activation_view(self):
+        if self.activation_view is not None and self.activation_handler is not None:
+            try:
+                self.activation_view.disconnect(self.activation_handler)
+            except (TypeError, RuntimeError):
+                pass
+        self.activation_view = self.activation_handler = None
+
+    def _watch_activation_view(self, *_args):
+        # Only activation, not selection, expresses a new track choice.
+        try:
+            page = self.shell.props.selected_page
+            view = page.get_entry_view() if isinstance(page, RB.Source) else None
+            if view == self.activation_view:
+                return
+            self._disconnect_activation_view()
+            if view is not None:
+                self.activation_handler = view.connect('entry-activated', self._on_entry_activated)
+                self.activation_view = view
+        except Exception:
+            LOG.exception('Session Restore: cannot monitor entry activation')
+
+    def _on_entry_activated(self, _view, _entry):
+        # Native activation may run before this handler. First-Play correction
+        # is deferred to idle, so cancel it before returning to the main loop.
+        if self.awaiting_play or self.restoring:
+            self._abandon_pending_for_external_playback()
+            self.checkpoint(force=True)
+
+    def _allow_first_play_correction(self):
+        try:
+            source = self._source_for_saved(self.saved or {})
+            return source is not None and self.shell.props.selected_page == source
+        except Exception:
+            return False
+
+    def _accept_new_playback(self):
+        self._abandon_pending_for_external_playback()
+        # Leave source selection to the new playback owner.
+        self.checkpoint(force=True)
 
     def on_song_changed(self, _player, entry):
         if self.restoring:
@@ -311,18 +360,18 @@ class SessionRestore(GObject.Object, Peas.Activatable):
                 return
         if self.awaiting_play and entry is not None:
             uri = entry.get_string(RB.RhythmDBPropType.LOCATION)
-            if uri == self.pending_seek_uri and self._native_shuffle_playing_source_matches():
+            if uri == self.pending_seek_uri and self._resume_source_matches():
                 if self.seek_timer_id is None:
                     self.seek_attempts = 0
                     self.seek_timer_id = GLib.timeout_add(200, self._finish_deferred_seek)
                 return
-            # The native Play action can ignore the highlighted entry and
-            # choose the play-order's next item. Correct this *only after*
-            # the user has pressed Play, never during startup. Keep mute held
-            # until the saved entry has actually started and been sought.
+            # A new song during a pending seek is always a new playback choice.
+            # Ordinary Play resumes the bookmark even if another row is
+            # highlighted. Explicit activation cancels the deferred correction.
+            if self.seek_timer_id is not None or not self._allow_first_play_correction():
+                self._accept_new_playback()
+                return
             if not self.correcting_first_play and self.first_play_correction_id is None:
-                LOG.warning('Session Restore: Play chose %s instead of saved %s; correcting playback',
-                            uri, self.pending_seek_uri)
                 self.first_play_correction_id = GLib.idle_add(self._correct_first_play)
             return
         if entry is not None:
@@ -332,6 +381,9 @@ class SessionRestore(GObject.Object, Peas.Activatable):
     def _correct_first_play(self):
         self.first_play_correction_id = None
         if not self.awaiting_play or not self.pending_seek_uri or self.correcting_first_play:
+            return GLib.SOURCE_REMOVE
+        if not self._allow_first_play_correction():
+            self._accept_new_playback()
             return GLib.SOURCE_REMOVE
         try:
             entry = self.db.entry_lookup_by_location(self.pending_seek_uri)
@@ -597,6 +649,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             # uses the selected row when there is no playing entry. Never call
             # play_entry() at startup: doing so starts a real audio stream.
             self._select_and_highlight(source, state['uri'])
+            self._watch_activation_view()
             self.saved = state
             self.pending_seek_uri = state['uri']
             self.pending_seek_position = max(0, int(state.get('position', 0)))
@@ -646,7 +699,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             view = source.get_entry_view()
             entry = self.db.entry_lookup_by_location(uri)
             if view is None or entry is None or not view.get_entry_contained(entry):
-                LOG.warning('Session Restore: saved song not selectable in %s; first-Play correction remains enabled',
+                LOG.warning('Session Restore: saved song not selectable in %s; native playback will take precedence',
                             source.props.name)
                 return
             view.select_none()
@@ -658,7 +711,7 @@ class SessionRestore(GObject.Object, Peas.Activatable):
             LOG.warning('Session Restore: preselected saved entry in %s for native Play',
                         source.props.name)
         except Exception:
-            LOG.exception('Session Restore: unable to preselect restored entry; first-Play correction remains enabled')
+            LOG.exception('Session Restore: unable to preselect restored entry; native playback will take precedence')
 
     def _restore_visible_source_activation(self):
         """After resume, reconnect native double-click handling to the visible page.
@@ -687,16 +740,19 @@ class SessionRestore(GObject.Object, Peas.Activatable):
     def _finish_deferred_seek(self):
         # Called ONLY after the user presses Play and Rhythmbox identifies the
         # selected song. Never open or pause the stream ourselves.
+        if not self.awaiting_play or not self.pending_seek_uri:
+            self.seek_timer_id = None
+            return GLib.SOURCE_REMOVE
         self.seek_attempts += 1
         try:
             entry = self.player.get_playing_entry()
             if entry is None:
                 raise RuntimeError('player entry is not established yet')
             uri = entry.get_string(RB.RhythmDBPropType.LOCATION)
-            if uri != self.pending_seek_uri or not self._native_shuffle_playing_source_matches():
-                if not self.correcting_first_play and self.first_play_correction_id is None:
-                    self.first_play_correction_id = GLib.idle_add(self._correct_first_play)
-                raise RuntimeError('wrong entry selected by player; correction pending')
+            if uri != self.pending_seek_uri or not self._resume_source_matches():
+                self.seek_timer_id = None
+                self._accept_new_playback()
+                return GLib.SOURCE_REMOVE
             if not self._playing_state():
                 raise RuntimeError('waiting for actual playback')
             position = self.pending_seek_position
